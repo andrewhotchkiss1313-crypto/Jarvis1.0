@@ -1,1 +1,222 @@
+name: Build Jarvis
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write app files
+        run: |
+          mkdir -p app/src/main/java/com/example/jarvis
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.jarvis'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.jarvis'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+              </queries>
+              <application android:label="Jarvis">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".ListenService" android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/jarvis/MainActivity.java <<'EOF'
+          package com.example.jarvis;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(40, 200, 40, 40);
+                  add(page, "1. Allow microphone", () -> requestPermissions(new String[]{
+                          Manifest.permission.RECORD_AUDIO,
+                          "android.permission.POST_NOTIFICATIONS"}, 1));
+                  add(page, "2. Allow display over apps", () -> startActivity(new Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName()))));
+                  add(page, "3. Start Jarvis", () -> {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                              == PackageManager.PERMISSION_GRANTED) {
+                          startForegroundService(new Intent(this, ListenService.class));
+                      }
+                  });
+                  add(page, "Stop", () -> stopService(new Intent(this, ListenService.class)));
+                  setContentView(page);
+              }
+
+              private void add(LinearLayout page, String text, Runnable action) {
+                  Button button = new Button(this);
+                  button.setText(text);
+                  button.setOnClickListener(v -> action.run());
+                  page.addView(button);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/jarvis/ListenService.java <<'EOF'
+          package com.example.jarvis;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.os.*;
+          import android.speech.*;
+          import java.util.ArrayList;
+          import java.util.Locale;
+
+          public class ListenService extends Service implements RecognitionListener {
+              private SpeechRecognizer recognizer;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int id) {
+                  NotificationManager manager = getSystemService(NotificationManager.class);
+                  manager.createNotificationChannel(new NotificationChannel(
+                          "jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "jarvis")
+                          .setContentTitle("Jarvis is listening")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .build());
+                  if (recognizer == null) {
+                      recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                      recognizer.setRecognitionListener(this);
+                      listen();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private void listen() {
+                  if (recognizer == null) return;
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  recognizer.startListening(i);
+              }
+
+              private void restart() {
+                  handler.removeCallbacksAndMessages(null);
+                  handler.postDelayed(this::listen, 700);
+              }
+
+              private static String clean(String s) {
+                  return s.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", "");
+              }
+
+              private void open(String wanted) {
+                  if (wanted.isEmpty()) return;
+                  PackageManager pm = getPackageManager();
+                  Intent query = new Intent(Intent.ACTION_MAIN)
+                          .addCategory(Intent.CATEGORY_LAUNCHER);
+                  String best = null;
+                  int bestScore = Integer.MAX_VALUE;
+                  for (ResolveInfo app : pm.queryIntentActivities(query, 0)) {
+                      String name = clean(app.loadLabel(pm).toString());
+                      if (!name.contains(wanted)) continue;
+                      int score = name.length() - wanted.length();
+                      if (score < bestScore) {
+                          bestScore = score;
+                          best = app.activityInfo.packageName;
+                      }
+                  }
+                  if (best == null) return;
+                  Intent launch = pm.getLaunchIntentForPackage(best);
+                  if (launch != null) startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+              }
+
+              @Override
+              public void onResults(Bundle results) {
+                  ArrayList<String> heard =
+                          results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                  if (heard != null && !heard.isEmpty()) {
+                      String text = clean(heard.get(0));
+                      int at = text.indexOf("jarvisopen");
+                      if (at >= 0) open(text.substring(at + "jarvisopen".length()));
+                  }
+                  restart();
+              }
+
+              @Override public void onError(int error) { restart(); }
+              @Override public void onReadyForSpeech(Bundle b) {}
+              @Override public void onBeginningOfSpeech() {}
+              @Override public void onRmsChanged(float v) {}
+              @Override public void onBufferReceived(byte[] b) {}
+              @Override public void onEndOfSpeech() {}
+              @Override public void onPartialResults(Bundle b) {}
+              @Override public void onEvent(int type, Bundle b) {}
+
+              @Override
+              public void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
+                  if (recognizer != null) recognizer.destroy();
+                  recognizer = null;
+                  super.onDestroy();
+              }
+
+              @Override public IBinder onBind(Intent intent) { return null; }
+          }
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug
+      - name: Publish download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" app/build/outputs/apk/debug/app-debug.apk --title "Jarvis $GITHUB_RUN_NUMBER" --notes "Jarvis app"
 
